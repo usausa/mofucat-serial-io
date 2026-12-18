@@ -197,10 +197,20 @@ public sealed class SerialLineReader : IDisposable
         {
             serialPort.DataReceived -= OnDataReceived;
 
-            lock (sync)
+            if (sync.IsHeldByCurrentThread)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
-                buffer = null!;
+                head = 0;
+                tail = 0;
+                count = 0;
+                search = 0;
+            }
+            else
+            {
+                lock (sync)
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = null!;
+                }
             }
 
             if (ownsSerialPort)
@@ -378,6 +388,10 @@ public sealed class SerialLineReader : IDisposable
 
             // Raise overflow event
             RaiseBufferOverflow(discardedBytes);
+            if (disposed != 0)
+            {
+                return;
+            }
         }
         else
         {
@@ -401,6 +415,10 @@ public sealed class SerialLineReader : IDisposable
 
                 // Raise overflow event
                 RaiseBufferOverflow(discardedBytes);
+                if (disposed != 0)
+                {
+                    return;
+                }
             }
         }
 
@@ -459,6 +477,15 @@ public sealed class SerialLineReader : IDisposable
                 break;
             }
 
+            // Move head past the delimiter
+            var lineHead = head;
+            var bytesToRemove = delimiterIndex + delimiter.Length;
+            head = (head + bytesToRemove) % maxBufferSize;
+            count -= bytesToRemove;
+
+            // Reset search position
+            search = 0;
+
             // Fire LineReceived event
             if (delimiterIndex > 0)
             {
@@ -466,15 +493,15 @@ public sealed class SerialLineReader : IDisposable
                 totalLinesReceived++;
 
                 // Check if line is contiguous
-                if (head + delimiterIndex <= maxBufferSize)
+                if (lineHead + delimiterIndex <= maxBufferSize)
                 {
                     // Process contiguous line
-                    RaiseLineReceived(buffer.AsSpan(head, delimiterIndex));
+                    RaiseLineReceived(buffer.AsSpan(lineHead, delimiterIndex));
                 }
                 else
                 {
                     // Process ring-wrapped line
-                    ProcessRingWrapLine(delimiterIndex);
+                    ProcessRingWrapLine(lineHead, delimiterIndex);
                 }
             }
             else
@@ -482,24 +509,16 @@ public sealed class SerialLineReader : IDisposable
                 // Empty line skipped
                 totalEmptyLinesSkipped++;
             }
-
-            // Move head past the delimiter
-            var bytesToRemove = delimiterIndex + delimiter.Length;
-            head = (head + bytesToRemove) % maxBufferSize;
-            count -= bytesToRemove;
-
-            // Reset search position
-            search = 0;
         }
     }
 
-    private void ProcessRingWrapLine(int delimiterIndex)
+    private void ProcessRingWrapLine(int lineHead, int delimiterIndex)
     {
         // If the size is small, use stack allocation
         if (delimiterIndex <= StackAllocThreshold)
         {
             Span<byte> tempBuffer = stackalloc byte[delimiterIndex];
-            CopyFromRingBuffer(tempBuffer);
+            CopyFromRingBuffer(lineHead, tempBuffer);
             RaiseLineReceived(tempBuffer);
         }
         else
@@ -508,7 +527,7 @@ public sealed class SerialLineReader : IDisposable
             var tempBuffer = ArrayPool<byte>.Shared.Rent(delimiterIndex);
             try
             {
-                CopyFromRingBuffer(tempBuffer.AsSpan(0, delimiterIndex));
+                CopyFromRingBuffer(lineHead, tempBuffer.AsSpan(0, delimiterIndex));
                 ReadOnlySpan<byte> line = tempBuffer.AsSpan(0, delimiterIndex);
                 RaiseLineReceived(line);
             }
@@ -613,10 +632,10 @@ public sealed class SerialLineReader : IDisposable
         return -1;
     }
 
-    private void CopyFromRingBuffer(Span<byte> destination)
+    private void CopyFromRingBuffer(int start, Span<byte> destination)
     {
         // Copy data from ring buffer to destination span
-        var sourceIndex = head;
+        var sourceIndex = start;
         var destinationIndex = 0;
 
         var remaining = destination.Length;
