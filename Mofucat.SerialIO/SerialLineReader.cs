@@ -579,7 +579,8 @@ public sealed class SerialLineReader : IDisposable
 
             // Check wrap-boundary overlap
             var overlapStart = Math.Max(0, mSeg1Len - (delimiterLen - 1));
-            for (var i = overlapStart; i < mSeg1Len; i++)
+            var overlapEnd = Math.Min(mSeg1Len, searchCount - delimiterLen + 1);
+            for (var i = overlapStart; i < overlapEnd; i++)
             {
                 var found = true;
                 for (var j = 0; j < delimiterLen; j++)

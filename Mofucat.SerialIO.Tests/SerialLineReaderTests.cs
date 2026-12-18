@@ -619,6 +619,63 @@ public sealed class SerialLineReaderTests
     }
 
     [Fact]
+    public void TestMultiByteDelimiterSplitAtRingWrap()
+    {
+        // Multi-byte delimiter split reception across ring wrap-around test
+
+        // Setup
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: "\r\n\r\n"u8.ToArray(),
+            maxBufferSize: 10);
+
+        var list = new List<string>();
+        using var event1 = new ManualResetEventSlim(false);
+        using var event2 = new ManualResetEventSlim(false);
+        ManualResetEventSlim?[] events = [event1, event2];
+        var receivedCount = 0;
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            var line = Encoding.UTF8.GetString(lineBytes);
+            list.Add(line);
+            events[receivedCount]?.Set();
+            receivedCount++;
+        };
+
+        receivePort.Open();
+        sendPort.Open();
+
+        // Start Test
+
+        // 1st data send
+        sendPort.Write("ABC\r\n\r\n");
+        event1.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
+
+        // Send delimiter split across wrap-around
+        sendPort.Write("XY\r\n");
+        Assert.True(WaitForStats(reader, static x => x.CurrentBufferUsage == 4));
+        sendPort.Write("\r\n");
+        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
+
+        sendPort.Close();
+
+        // Assert
+
+        // Assert received data
+        Assert.Equal(2, list.Count);
+        Assert.Equal("ABC", list[0]);
+        Assert.Equal("XY", list[1]);
+
+        // Assert statistics
+        var stats = reader.GetStatistics();
+        Assert.Equal(2, stats.TotalLinesReceived);
+        Assert.Equal(13, stats.TotalBytesReceived); // 7+4+2
+    }
+
+    [Fact]
     public void TestMaxBufferSizeExactly()
     {
         // Exact buffer size data test
