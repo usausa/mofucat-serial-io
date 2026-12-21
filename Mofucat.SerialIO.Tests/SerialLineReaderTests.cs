@@ -2360,6 +2360,368 @@ public sealed class SerialLineReaderTests
     }
 
     [Fact]
+    public void TestErrorOnLineReceivedException()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 50);
+
+        var thrown = new InvalidOperationException("Line handler error");
+        var list = new List<string>();
+        var errors = new List<Exception>();
+        object? errorSender = null;
+        var callbackErrorsInHandler = -1L;
+        using var lineEvent = new ManualResetEventSlim(false);
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            var line = Encoding.UTF8.GetString(lineBytes);
+            list.Add(line);
+
+            if (line == "ERROR")
+            {
+                throw thrown;
+            }
+
+            if (line == "NEXT")
+            {
+                lineEvent.Set();
+            }
+        };
+        reader.Error += (sender, exception) =>
+        {
+            errors.Add(exception);
+            errorSender = sender;
+            callbackErrorsInHandler = ((SerialLineReader)sender).TotalCallbackErrors;
+        };
+
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("ERROR\nNEXT\n");
+        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+
+        sendPort.Close();
+
+        Assert.Equal(2, list.Count);
+        Assert.Equal("ERROR", list[0]);
+        Assert.Equal("NEXT", list[1]);
+        Assert.Single(errors);
+        Assert.Same(thrown, errors[0]);
+        Assert.Same(reader, errorSender);
+        Assert.Equal(1, callbackErrorsInHandler);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(2, stats.TotalLinesReceived);
+        Assert.Equal(1, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.TotalReceiveErrors);
+    }
+
+    [Fact]
+    public void TestErrorOnBufferOverflowException()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 10);
+
+        var thrown = new InvalidOperationException("Overflow handler error");
+        var list = new List<string>();
+        var errors = new List<Exception>();
+        using var lineEvent = new ManualResetEventSlim(false);
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            list.Add(Encoding.UTF8.GetString(lineBytes));
+            lineEvent.Set();
+        };
+        reader.BufferOverflow += (_, _) => throw thrown;
+        reader.Error += (_, exception) =>
+        {
+            errors.Add(exception);
+        };
+
+        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("0123456789ABCDE\n");
+        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+
+        sendPort.Close();
+
+        Assert.Single(list);
+        Assert.Equal("6789ABCDE", list[0]);
+        Assert.Single(errors);
+        Assert.Same(thrown, errors[0]);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(1, stats.TotalOverflowCount);
+        Assert.Equal(1, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.TotalReceiveErrors);
+    }
+
+    [Fact]
+    public void TestErrorOnReceiveError()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 10);
+
+        var errors = new List<Exception>();
+        var receiveErrorsInHandler = -1L;
+        using var errorEvent = new ManualResetEventSlim(false);
+
+        reader.BufferOverflow += (_, _) =>
+        {
+            receivePort.Close();
+        };
+        reader.Error += (sender, exception) =>
+        {
+            errors.Add(exception);
+            receiveErrorsInHandler = ((SerialLineReader)sender).TotalReceiveErrors;
+            errorEvent.Set();
+        };
+
+        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("0123456789ABCDE\n");
+        Assert.True(errorEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+        Thread.Sleep(SendWait);
+
+        sendPort.Close();
+
+        Assert.Single(errors);
+        Assert.IsType<InvalidOperationException>(errors[0]);
+        Assert.Equal(1, receiveErrorsInHandler);
+        Assert.False(receivePort.IsOpen);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(1, stats.TotalReceiveErrors);
+        Assert.Equal(0, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.TotalLinesReceived);
+    }
+
+    [Fact]
+    public void TestErrorOnReceiveTimeout()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 10);
+
+        var list = new List<string>();
+        var errors = new List<Exception>();
+        var discard = true;
+        using var errorEvent = new ManualResetEventSlim(false);
+        using var lineEvent = new ManualResetEventSlim(false);
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            list.Add(Encoding.UTF8.GetString(lineBytes));
+            lineEvent.Set();
+        };
+        reader.BufferOverflow += (_, _) =>
+        {
+            if (discard)
+            {
+                discard = false;
+                receivePort.DiscardInBuffer();
+            }
+        };
+        reader.Error += (_, exception) =>
+        {
+            errors.Add(exception);
+            errorEvent.Set();
+        };
+
+        receivePort.ReadTimeout = 100;
+        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("0123456789ABCDE\n");
+        Assert.True(errorEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+
+        receivePort.ReceivedBytesThreshold = 1;
+        sendPort.Write("OK\n");
+        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+
+        sendPort.Close();
+
+        Assert.Single(errors);
+        Assert.IsType<TimeoutException>(errors[0]);
+        Assert.Single(list);
+        Assert.Equal("OK", list[0]);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(1, stats.TotalReceiveErrors);
+        Assert.Equal(0, stats.TotalCallbackErrors);
+    }
+
+    [Fact]
+    public void TestErrorHandlerException()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 50);
+
+        var list = new List<string>();
+        var errorCount = 0;
+        using var lineEvent = new ManualResetEventSlim(false);
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            var line = Encoding.UTF8.GetString(lineBytes);
+            list.Add(line);
+
+            if (line == "ERROR")
+            {
+                throw new InvalidOperationException("Line handler error");
+            }
+
+            if (line == "NEXT")
+            {
+                lineEvent.Set();
+            }
+        };
+        reader.Error += (_, _) =>
+        {
+            errorCount++;
+            throw new FormatException("Error handler error");
+        };
+
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("ERROR\nNEXT\n");
+        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+
+        sendPort.Close();
+
+        Assert.Equal(2, list.Count);
+        Assert.Equal("ERROR", list[0]);
+        Assert.Equal("NEXT", list[1]);
+        Assert.Equal(1, errorCount);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(2, stats.TotalLinesReceived);
+        Assert.Equal(2, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.TotalReceiveErrors);
+    }
+
+    [Fact]
+    public void TestDisposeInErrorHandler()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 50);
+
+        var list = new List<string>();
+        using var disposedEvent = new ManualResetEventSlim(false);
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            var line = Encoding.UTF8.GetString(lineBytes);
+            list.Add(line);
+
+            if (line == "ERROR")
+            {
+                throw new InvalidOperationException("Line handler error");
+            }
+        };
+        reader.Error += (sender, _) =>
+        {
+            ((SerialLineReader)sender).Dispose();
+            disposedEvent.Set();
+        };
+
+        receivePort.ReceivedBytesThreshold = 10;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("A\nERROR\nB\n");
+        Assert.True(disposedEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+        Thread.Sleep(SendWait);
+
+        sendPort.Close();
+
+        Assert.Equal(2, list.Count);
+        Assert.Equal("A", list[0]);
+        Assert.Equal("ERROR", list[1]);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(2, stats.TotalLinesReceived);
+        Assert.Equal(1, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.TotalReceiveErrors);
+        Assert.Equal(0, stats.CurrentBufferUsage);
+    }
+
+    [Fact]
+    public void TestDisposeInErrorHandlerOnReceiveError()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 10,
+            ownsSerialPort: true);
+
+        var errors = new List<Exception>();
+        using var disposedEvent = new ManualResetEventSlim(false);
+
+        reader.BufferOverflow += (_, _) =>
+        {
+            receivePort.DiscardInBuffer();
+        };
+        reader.Error += (sender, exception) =>
+        {
+            errors.Add(exception);
+            ((SerialLineReader)sender).Dispose();
+            disposedEvent.Set();
+        };
+
+        receivePort.ReadTimeout = 100;
+        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("0123456789ABCDE\n");
+        Assert.True(disposedEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+        Thread.Sleep(SendWait);
+
+        sendPort.Close();
+
+        Assert.Single(errors);
+        Assert.IsType<TimeoutException>(errors[0]);
+        Assert.False(receivePort.IsOpen);
+
+        var stats = reader.GetStatistics();
+        Assert.Equal(1, stats.TotalReceiveErrors);
+        Assert.Equal(0, stats.TotalCallbackErrors);
+        Assert.Equal(0, stats.CurrentBufferUsage);
+    }
+
+    [Fact]
     public void TestConstructorValidation()
     {
         // maxBufferSize=0 must throw ArgumentOutOfRangeException

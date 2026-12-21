@@ -7,6 +7,8 @@ public delegate void LineReceivedCallback(object sender, ReadOnlySpan<byte> line
 
 public delegate void BufferOverflowCallback(object sender, int discardedBytes);
 
+public delegate void ErrorCallback(object sender, Exception exception);
+
 #pragma warning disable CA1034
 public sealed class SerialLineReader : IDisposable
 {
@@ -14,6 +16,8 @@ public sealed class SerialLineReader : IDisposable
     public event LineReceivedCallback? LineReceived;
 
     public event BufferOverflowCallback? BufferOverflow;
+
+    public event ErrorCallback? Error;
 #pragma warning restore CA1003
 
     private const int StackAllocThreshold = 512;
@@ -266,9 +270,10 @@ public sealed class SerialLineReader : IDisposable
         {
             handler.Invoke(this, line);
         }
-        catch
+        catch (Exception ex)
         {
             totalCallbackErrors++;
+            RaiseError(ex);
         }
 #pragma warning restore CA1031
     }
@@ -286,6 +291,27 @@ public sealed class SerialLineReader : IDisposable
         {
             handler.Invoke(this, discardedBytes);
         }
+        catch (Exception ex)
+        {
+            totalCallbackErrors++;
+            RaiseError(ex);
+        }
+#pragma warning restore CA1031
+    }
+
+    private void RaiseError(Exception exception)
+    {
+        var handler = Error;
+        if (handler is null)
+        {
+            return;
+        }
+
+#pragma warning disable CA1031
+        try
+        {
+            handler.Invoke(this, exception);
+        }
         catch
         {
             totalCallbackErrors++;
@@ -299,15 +325,15 @@ public sealed class SerialLineReader : IDisposable
 
     private void OnDataReceived(object sender, SerialDataReceivedEventArgs e)
     {
-        try
+        lock (sync)
         {
-            lock (sync)
+            if (disposed != 0)
             {
-                if (disposed != 0)
-                {
-                    return;
-                }
+                return;
+            }
 
+            try
+            {
                 var bytesToRead = serialPort.BytesToRead;
                 if (bytesToRead == 0)
                 {
@@ -320,35 +346,33 @@ public sealed class SerialLineReader : IDisposable
                 // Parse lines
                 ProcessLines();
             }
-        }
-        catch (InvalidOperationException)
-        {
-            IncrementReceiveErrors();
-        }
-        catch (OperationCanceledException)
-        {
-            IncrementReceiveErrors();
-        }
-        catch (IOException)
-        {
-            IncrementReceiveErrors();
-        }
-        catch (TimeoutException)
-        {
-            IncrementReceiveErrors();
-        }
-        catch (UnauthorizedAccessException)
-        {
-            IncrementReceiveErrors();
+            catch (InvalidOperationException ex)
+            {
+                RaiseReceiveError(ex);
+            }
+            catch (OperationCanceledException ex)
+            {
+                RaiseReceiveError(ex);
+            }
+            catch (IOException ex)
+            {
+                RaiseReceiveError(ex);
+            }
+            catch (TimeoutException ex)
+            {
+                RaiseReceiveError(ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                RaiseReceiveError(ex);
+            }
         }
     }
 
-    private void IncrementReceiveErrors()
+    private void RaiseReceiveError(Exception exception)
     {
-        lock (sync)
-        {
-            totalReceiveErrors++;
-        }
+        totalReceiveErrors++;
+        RaiseError(exception);
     }
 
     private void WriteToRingBuffer(int bytesToRead)
