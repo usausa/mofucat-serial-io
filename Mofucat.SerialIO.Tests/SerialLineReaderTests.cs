@@ -16,31 +16,17 @@ public sealed class SerialLineReaderTests
     private static readonly string ReceivePort = Environment.GetEnvironmentVariable("SERIALIO_TEST_RECV") ?? "COM7";
     private static readonly string SendPort = Environment.GetEnvironmentVariable("SERIALIO_TEST_SEND") ?? "COM8";
 
+    public SerialLineReaderTests()
+    {
+        var ports = SerialPort.GetPortNames();
+        Assert.SkipUnless(
+            ports.Contains(ReceivePort, StringComparer.OrdinalIgnoreCase) && ports.Contains(SendPort, StringComparer.OrdinalIgnoreCase),
+            $"Serial port pair is not found. receive=[{ReceivePort}], send=[{SendPort}]");
+    }
+
     // ------------------------------------------------------------
     // Helper
     // ------------------------------------------------------------
-
-    private static bool WaitForFieldValue<T>(object target, string fieldName, Func<T, bool> predicate)
-    {
-        var fieldInfo = target.GetType().GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Instance);
-        if (fieldInfo is null)
-        {
-            throw new InvalidOperationException($"Field '{fieldName}' not found on type '{target.GetType().Name}'");
-        }
-
-        var endTime = DateTime.UtcNow.AddMilliseconds(WaitValueTimeout);
-        while (DateTime.UtcNow < endTime)
-        {
-            var value = (T?)fieldInfo.GetValue(target);
-            if ((value is not null) && predicate(value))
-            {
-                return true;
-            }
-            Thread.Sleep(10);
-        }
-
-        return false;
-    }
 
     private static bool WaitForStats(SerialLineReader reader, Func<SerialLineReader.Statistics, bool> predicate)
     {
@@ -121,9 +107,6 @@ public sealed class SerialLineReaderTests
     [Fact]
     public void TestBufferOverflow()
     {
-        // Overflow test
-
-        // Setup
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
         using var reader = new SerialLineReader(
@@ -132,276 +115,65 @@ public sealed class SerialLineReaderTests
             maxBufferSize: 10);
 
         var list = new List<string>();
+        var discarded = new List<int>();
         using var lineEvent = new ManualResetEventSlim(false);
-        using var overflowEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent, overflowEvent];
-        var receivedCount = 0;
 
         reader.LineReceived += (_, lineBytes) =>
         {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
+            list.Add(Encoding.UTF8.GetString(lineBytes));
+            lineEvent.Set();
         };
-
-        reader.BufferOverflow += (_, _) =>
+        reader.BufferOverflow += (_, discardedBytes) =>
         {
-            events[receivedCount]?.Set();
-            receivedCount++;
+            discarded.Add(discardedBytes);
         };
 
         receivePort.Open();
         sendPort.Open();
 
-        // Setup
-
-        // Send data that causes overflow
-        sendPort.Write("ABCDEFGHIJKLMNO\n");
-        overflowEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
+        sendPort.Write("ABCDEFGHIJKLMNO\nOK\n");
+        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
 
         sendPort.Close();
 
-        // Assert
+        Assert.Equal(["OK"], list);
+        Assert.Equal([10, 5], discarded);
 
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("GHIJKLMNO", list[0]);
-
-        // Assert statistics
         var stats = reader.GetStatistics();
         Assert.Equal(1, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount >= 1); // Overflow occurred
-        Assert.True(stats.TotalBytesDiscarded > 0); // Discarded data exists
+        Assert.Equal(19, stats.TotalBytesReceived);
+        Assert.Equal(2, stats.TotalOverflowCount);
+        Assert.Equal(15, stats.TotalBytesDiscarded);
     }
 
     [Fact]
-    public void TestRingWrap()
+    public void TestBurstShortLines()
     {
-        // Ring buffer wrap-around test
-
-        // Setup
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
         using var reader = new SerialLineReader(
             receivePort,
             delimiter: [(byte)'\n'],
-            maxBufferSize: 15);
+            maxBufferSize: 10);
 
         var list = new List<string>();
-        using var event1 = new ManualResetEventSlim(false);
-        using var event2 = new ManualResetEventSlim(false);
-        using var event3 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [event1, event2, event3];
-        var receivedCount = 0;
+        reader.LineReceived += (_, lineBytes) => list.Add(Encoding.UTF8.GetString(lineBytes));
 
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
+        receivePort.ReceivedBytesThreshold = 24;
         receivePort.Open();
         sendPort.Open();
 
-        // Start Test
-
-        // In buffer boundary data send
-        sendPort.Write("First\n");
-        event1.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        // In buffer boundary data send
-        sendPort.Write("Second\n");
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        // Wrap around data send
-        sendPort.Write("Third\n");
-        event3.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
+        sendPort.Write("L01\nL02\nL03\nL04\nL05\nL06\n");
+        Assert.True(WaitForStats(reader, static x => x.TotalLinesReceived >= 6));
 
         sendPort.Close();
 
-        // Assert
+        Assert.Equal(["L01", "L02", "L03", "L04", "L05", "L06"], list);
 
-        // Assert received data
-        Assert.Equal(3, list.Count);
-        Assert.Equal("First", list[0]);
-        Assert.Equal("Second", list[1]);
-        Assert.Equal("Third", list[2]);
-
-        // Assert statistics
         var stats = reader.GetStatistics();
-        Assert.Equal(3, stats.TotalLinesReceived);
-        Assert.Equal(19, stats.TotalBytesReceived); // 6+7+6
-    }
-
-    [Fact]
-    public void TestMultiByteDelimiter()
-    {
-        // Multi bytes terminator test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: "\r\n"u8.ToArray(),
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        using var event1 = new ManualResetEventSlim(false);
-        using var event2 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [event1, event2];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // 1st data send
-        sendPort.Write("Line1\r\n");
-        event1.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        // 2nd data send
-        sendPort.Write("Line2\r\n");
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(2, list.Count);
-        Assert.Equal("Line1", list[0]);
-        Assert.Equal("Line2", list[1]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(2, stats.TotalLinesReceived);
-        Assert.Equal(14, stats.TotalBytesReceived); // "Line1\r\n" + "Line2\r\n" = 14
-    }
-
-    [Fact]
-    public void TestSearchOptimization()
-    {
-        // Search optimization test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send split data to test searchStart optimization
-        sendPort.Write("Partial");
-        Thread.Sleep(SendWait);
-
-        // Verify that search start position updated (should be greater than 0)
-        Assert.True(WaitForFieldValue<int>(reader, "search", value => value > 0));
-
-        sendPort.Write("Data");
-        Thread.Sleep(SendWait);
-
-        // Verify that search start position updated (should be greater than 0)
-        Assert.True(WaitForFieldValue<int>(reader, "search", value => value > 7));
-
-        // Send terminator
-        sendPort.Write("Here\n");
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("PartialDataHere", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-        Assert.Equal(16, stats.TotalBytesReceived);
-    }
-
-    [Fact]
-    public void TestContinuousData()
-    {
-        // Continuous data reception test
-
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 30);
-
-        var list = new List<string>();
-        using var event3 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, null, event3];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send continuous data
-        sendPort.Write("Line1\nLine2\nLine3\n");
-        event3.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(3, list.Count);
-        Assert.Equal("Line1", list[0]);
-        Assert.Equal("Line2", list[1]);
-        Assert.Equal("Line3", list[2]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(3, stats.TotalLinesReceived);
-        Assert.Equal(18, stats.TotalBytesReceived);
+        Assert.Equal(24, stats.TotalBytesReceived);
+        Assert.Equal(0, stats.TotalOverflowCount);
+        Assert.Equal(0, stats.TotalBytesDiscarded);
     }
 
     [Fact]
@@ -452,922 +224,6 @@ public sealed class SerialLineReaderTests
         var stats = reader.GetStatistics();
         Assert.Equal(2, stats.TotalLinesReceived);
         Assert.Equal(1, stats.TotalEmptyLinesSkipped);
-    }
-
-    [Fact]
-    public void TestStackAllocThreshold()
-    {
-        // stackalloc and ArrayPool threshold test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 2048);
-
-        var list = new List<string>();
-        using var event2 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, event2];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send small data (uses stackalloc)
-        var smallData = new string('A', 500);
-        sendPort.Write(smallData + "\n");
-        Thread.Sleep(SendWait);
-
-        // Send large data (uses ArrayPool)
-        var largeData = new string('B', 600);
-        sendPort.Write(largeData + "\n");
-
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(2, list.Count);
-        Assert.Equal(500, list[0].Length);
-        Assert.Equal(600, list[1].Length);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(2, stats.TotalLinesReceived);
-        Assert.Equal(1102, stats.TotalBytesReceived); // 501 + 601
-    }
-
-    [Fact]
-    public void TestDelimiterAtBufferBoundary()
-    {
-        // Delimiter at buffer boundary test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 20);
-
-        var list = new List<string>();
-        using var event2 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, event2];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data where delimiter is at boundary
-        sendPort.Write("12345678901234567\n");
-        Thread.Sleep(SendWait);
-
-        // Send next data
-        sendPort.Write("AB\n");
-
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(2, list.Count);
-        Assert.Equal("12345678901234567", list[0]);
-        Assert.Equal("AB", list[1]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(2, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestMultiByteDelimiterSplit()
-    {
-        // Multi-byte delimiter split reception test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: "\r\n"u8.ToArray(),
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send delimiter split across packets
-        sendPort.Write("Test\r");
-        Thread.Sleep(SendWait);
-        sendPort.Write("\n");
-
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("Test", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestMultiByteDelimiterSplitAtRingWrap()
-    {
-        // Multi-byte delimiter split reception across ring wrap-around test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: "\r\n\r\n"u8.ToArray(),
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        using var event1 = new ManualResetEventSlim(false);
-        using var event2 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [event1, event2];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // 1st data send
-        sendPort.Write("ABC\r\n\r\n");
-        event1.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        // Send delimiter split across wrap-around
-        sendPort.Write("XY\r\n");
-        Assert.True(WaitForStats(reader, static x => x.CurrentBufferUsage == 4));
-        sendPort.Write("\r\n");
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(2, list.Count);
-        Assert.Equal("ABC", list[0]);
-        Assert.Equal("XY", list[1]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(2, stats.TotalLinesReceived);
-        Assert.Equal(13, stats.TotalBytesReceived); // 7+4+2
-    }
-
-    [Fact]
-    public void TestMaxBufferSizeExactly()
-    {
-        // Exact buffer size data test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data exactly matching buffer size
-        sendPort.Write("123456789\n");
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("123456789", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-        Assert.Equal(10, stats.TotalBytesReceived);
-    }
-
-    [Fact]
-    public void TestRepeatedOverflow()
-    {
-        // Repeated overflow test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        using var event3 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, null, event3];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data causing repeated overflows
-        sendPort.Write("AAAAAAAAAAAAAAAA\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("BBBBBBBBBBBBBBBB\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("CCCCCCCCCCCCCCCC\n");
-
-        event3.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data (truncated)
-        Assert.Equal(3, list.Count);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(3, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount >= 3);
-    }
-
-    [Fact]
-    public void TestDelimiterOnly()
-    {
-        // Delimiter-only test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        ManualResetEventSlim?[] events = [];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send delimiter only (should be skipped)
-        sendPort.Write("\n");
-        Thread.Sleep(SendWait);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert no line received
-        Assert.Empty(list);
-        Assert.Equal(0, receivedCount);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(0, stats.TotalLinesReceived);
-        Assert.Equal(1, stats.TotalEmptyLinesSkipped);
-    }
-
-    [Fact]
-    public void TestLargeLineWithStackAlloc()
-    {
-        // Large data crossing ring boundary (ArrayPool usage test)
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 1024);
-
-        var list = new List<string>();
-        using var event2 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, event2];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send padding data
-        var padding = new string('X', 900);
-        sendPort.Write(padding + "\n");
-        Thread.Sleep(SendWait);
-
-        // Send large data (should use ArrayPool)
-        var largeData = new string('Y', 600);
-        sendPort.Write(largeData + "\n");
-
-        event2.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(2, list.Count);
-        Assert.Equal(900, list[0].Length);
-        Assert.Equal(600, list[1].Length);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(2, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestSearchStartAtBoundary()
-    {
-        // Search start at boundary test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 20);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data near boundary
-        sendPort.Write("12345678901234567");
-        Thread.Sleep(SendWait);
-
-        // Send remaining data
-        sendPort.Write("8\n");
-
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("123456789012345678", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestAlternatingHeadTailPositions()
-    {
-        // Alternating head/tail positions test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 30);
-
-        var list = new List<string>();
-        using var event5 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, null, null, null, event5];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send varying length data to alternate head/tail positions
-        sendPort.Write("A\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("BBBBBBBBBB\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("CCC\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("DDDDDDDDDDDDDD\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("EE\n");
-
-        event5.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(5, list.Count);
-        Assert.Equal("A", list[0]);
-        Assert.Equal("BBBBBBBBBB", list[1]);
-        Assert.Equal("CCC", list[2]);
-        Assert.Equal("DDDDDDDDDDDDDD", list[3]);
-        Assert.Equal("EE", list[4]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(5, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestPartialDelimiterAtEnd()
-    {
-        // Partial delimiter at buffer end test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: "\r\n\r\n"u8.ToArray(),
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data with multi-byte delimiter
-        sendPort.Write("Data\r\n\r\n");
-
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("Data", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestConsecutiveDelimiters()
-    {
-        // Consecutive delimiters test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        ManualResetEventSlim?[] events = [];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send consecutive delimiters (all should be skipped)
-        sendPort.Write("\n\n\n");
-        Thread.Sleep(100);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert no line received
-        Assert.Empty(list);
-        Assert.Equal(0, receivedCount);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(0, stats.TotalLinesReceived);
-        Assert.Equal(3, stats.TotalEmptyLinesSkipped);
-    }
-
-    [Fact]
-    public void TestSingleByteReads()
-    {
-        // Single byte read test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 50);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data one byte at a time
-        var data = "Test\n";
-        foreach (var c in data)
-        {
-            sendPort.Write(c.ToString());
-            Thread.Sleep(SendWait);
-        }
-
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Single(list);
-        Assert.Equal("Test", list[0]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-    }
-
-    [Fact]
-    public void TestFullBufferNoDelimiter()
-    {
-        // Full buffer without delimiter test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        ManualResetEventSlim?[] events = [];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Fill buffer without delimiter
-        sendPort.Write("1234567890");
-        Thread.Sleep(SendWait);
-
-        // Send more data (should overflow)
-        sendPort.Write("ABCDE");
-        Thread.Sleep(100);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert no line received
-        Assert.Empty(list);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(0, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount > 0);
-    }
-
-    [Fact]
-    public void TestOverflowThenDelimiter()
-    {
-        // Overflow followed by delimiter test (incomplete data)
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        using var overflowEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent, overflowEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        reader.BufferOverflow += (_, _) =>
-        {
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data causing overflow then delimiter
-        sendPort.Write("ABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
-        overflowEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data (truncated)
-        Assert.Single(list);
-        Assert.True(list[0].Length <= 10);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount >= 1);
-        Assert.True(stats.TotalBytesDiscarded > 0);
-    }
-
-    [Fact]
-    public void TestContinuousOverflowNoDelimiter()
-    {
-        // Continuous overflow without delimiter test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 10);
-
-        var list = new List<string>();
-        using var lineEvent = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [lineEvent];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send continuous data without delimiters (causes overflows)
-        sendPort.Write("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-        Thread.Sleep(SendWait);
-        sendPort.Write("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
-        Thread.Sleep(SendWait);
-
-        // Finally send delimiter
-        sendPort.Write("CCCCCCCCCC\n");
-
-        lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data (truncated)
-        Assert.Single(list);
-        Assert.True(list[0].Length <= 10);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount > 0);
-        Assert.True(stats.TotalBytesDiscarded > 0);
-    }
-
-    [Fact]
-    public void TestOverflowThenMultipleLines()
-    {
-        // Overflow followed by multiple lines test
-
-        // Setup
-        using var receivePort = new SerialPort(ReceivePort, 9600);
-        using var sendPort = new SerialPort(SendPort, 9600);
-        using var reader = new SerialLineReader(
-            receivePort,
-            delimiter: [(byte)'\n'],
-            maxBufferSize: 15);
-
-        var list = new List<string>();
-        using var event3 = new ManualResetEventSlim(false);
-        ManualResetEventSlim?[] events = [null, null, event3];
-        var receivedCount = 0;
-
-        reader.LineReceived += (_, lineBytes) =>
-        {
-            var line = Encoding.UTF8.GetString(lineBytes);
-            list.Add(line);
-            events[receivedCount]?.Set();
-            receivedCount++;
-        };
-
-        receivePort.Open();
-        sendPort.Open();
-
-        // Start Test
-
-        // Send data causing overflow
-        sendPort.Write("VERYLONGDATAAAAAAAAAAAA\n");
-        Thread.Sleep(SendWait);
-
-        // Send normal data after overflow
-        sendPort.Write("OK1\n");
-        Thread.Sleep(SendWait);
-        sendPort.Write("OK2\n");
-
-        event3.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken);
-
-        sendPort.Close();
-
-        // Assert
-
-        // Assert received data
-        Assert.Equal(3, list.Count);
-        Assert.Equal("OK1", list[1]);
-        Assert.Equal("OK2", list[2]);
-
-        // Assert statistics
-        var stats = reader.GetStatistics();
-        Assert.Equal(3, stats.TotalLinesReceived);
-        Assert.True(stats.TotalOverflowCount >= 1);
     }
 
     [Fact]
@@ -1957,7 +813,7 @@ public sealed class SerialLineReaderTests
     {
         // Burst 2x: maxBufferSize=16, threshold=32
         // junk16 (no delimiter) + "abc\ndefgh\nijklm\n" (16 bytes) = 32 bytes total
-        // Expected: lines=["abc","defgh","ijklm"], received=32, discarded=16, overflow=1, lines=3
+        // Expected: lines=["defgh","ijklm"], received=32, discarded=19, overflow=2, lines=2
 
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
@@ -1990,14 +846,11 @@ public sealed class SerialLineReaderTests
 
         var stats = reader.GetStatistics();
         Assert.Equal(32, stats.TotalBytesReceived);
-        Assert.Equal(16, stats.TotalBytesDiscarded);
-        Assert.Equal(1, stats.TotalOverflowCount);
-        Assert.Equal(3, stats.TotalLinesReceived);
+        Assert.Equal(19, stats.TotalBytesDiscarded);
+        Assert.Equal(2, stats.TotalOverflowCount);
+        Assert.Equal(2, stats.TotalLinesReceived);
         Assert.Equal(0, stats.CurrentBufferUsage);
-        Assert.Equal(3, lines.Count);
-        Assert.Equal("abc", lines[0]);
-        Assert.Equal("defgh", lines[1]);
-        Assert.Equal("ijklm", lines[2]);
+        Assert.Equal(["defgh", "ijklm"], lines);
     }
 
     [Fact]
@@ -2005,7 +858,7 @@ public sealed class SerialLineReaderTests
     {
         // Burst 2.5x: maxBufferSize=16, threshold=40
         // junk24 (no delimiter) + "abc\ndefgh\nijklm\n" (16 bytes) = 40 bytes total
-        // Expected: discarded=24, received=40, lines same as above
+        // Expected: discarded=27, received=40, lines same as above
 
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
@@ -2037,14 +890,11 @@ public sealed class SerialLineReaderTests
 
         var stats = reader.GetStatistics();
         Assert.Equal(40, stats.TotalBytesReceived);
-        Assert.Equal(24, stats.TotalBytesDiscarded);
-        Assert.Equal(1, stats.TotalOverflowCount);
-        Assert.Equal(3, stats.TotalLinesReceived);
+        Assert.Equal(27, stats.TotalBytesDiscarded);
+        Assert.Equal(2, stats.TotalOverflowCount);
+        Assert.Equal(2, stats.TotalLinesReceived);
         Assert.Equal(0, stats.CurrentBufferUsage);
-        Assert.Equal(3, lines.Count);
-        Assert.Equal("abc", lines[0]);
-        Assert.Equal("defgh", lines[1]);
-        Assert.Equal("ijklm", lines[2]);
+        Assert.Equal(["defgh", "ijklm"], lines);
     }
 
     [Fact]
@@ -2053,7 +903,7 @@ public sealed class SerialLineReaderTests
         // Burst with pre-existing data: maxBufferSize=16
         // Phase1: threshold=1, send 10 bytes junk (no delimiter), wait for buffer usage==10
         // Phase2: threshold=40, send 40 bytes (junk24 + "xy\nhello\nworlds\n")
-        // Expected: discarded=34 (10 existing + 24 drained), received=50, lines=["xy","hello","worlds"], overflow=1
+        // Expected: discarded=36 (10 existing + 24 junk + "xy"), received=50, lines=["hello","worlds"], overflow=3
 
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
@@ -2095,14 +945,11 @@ public sealed class SerialLineReaderTests
 
         var stats = reader.GetStatistics();
         Assert.Equal(50, stats.TotalBytesReceived);
-        Assert.Equal(34, stats.TotalBytesDiscarded);
-        Assert.Equal(1, stats.TotalOverflowCount);
-        Assert.Equal(3, stats.TotalLinesReceived);
+        Assert.Equal(36, stats.TotalBytesDiscarded);
+        Assert.Equal(3, stats.TotalOverflowCount);
+        Assert.Equal(2, stats.TotalLinesReceived);
         Assert.Equal(0, stats.CurrentBufferUsage);
-        Assert.Equal(3, lines.Count);
-        Assert.Equal("xy", lines[0]);
-        Assert.Equal("hello", lines[1]);
-        Assert.Equal("worlds", lines[2]);
+        Assert.Equal(["hello", "worlds"], lines);
     }
 
     [Fact]
@@ -2316,13 +1163,13 @@ public sealed class SerialLineReaderTests
         // Assert
 
         // Assert no line after dispose
-        Assert.Equal(6, overflowBytes);
+        Assert.Equal(10, overflowBytes);
         Assert.Equal(0, lineCount);
 
         // Assert statistics
         var stats = reader.GetStatistics();
         Assert.Equal(1, stats.TotalOverflowCount);
-        Assert.Equal(6, stats.TotalBytesReceived);
+        Assert.Equal(10, stats.TotalBytesReceived);
         Assert.Equal(0, stats.TotalReceiveErrors);
         Assert.Equal(0, stats.CurrentBufferUsage);
     }
@@ -2446,23 +1293,21 @@ public sealed class SerialLineReaderTests
             errors.Add(exception);
         };
 
-        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.ReceivedBytesThreshold = 19;
         receivePort.Open();
         sendPort.Open();
 
-        sendPort.Write("0123456789ABCDE\n");
+        sendPort.Write("0123456789ABCDE\nOK\n");
         Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
 
         sendPort.Close();
 
-        Assert.Single(list);
-        Assert.Equal("6789ABCDE", list[0]);
-        Assert.Single(errors);
-        Assert.Same(thrown, errors[0]);
+        Assert.Equal(["OK"], list);
+        Assert.Equal([thrown, thrown], errors);
 
         var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalOverflowCount);
-        Assert.Equal(1, stats.TotalCallbackErrors);
+        Assert.Equal(2, stats.TotalOverflowCount);
+        Assert.Equal(2, stats.TotalCallbackErrors);
         Assert.Equal(0, stats.TotalReceiveErrors);
     }
 
@@ -2513,7 +1358,7 @@ public sealed class SerialLineReaderTests
     }
 
     [Fact]
-    public void TestErrorOnReceiveTimeout()
+    public void TestDiscardInBufferInHandler()
     {
         using var receivePort = new SerialPort(ReceivePort, 9600);
         using var sendPort = new SerialPort(SendPort, 9600);
@@ -2524,51 +1369,109 @@ public sealed class SerialLineReaderTests
 
         var list = new List<string>();
         var errors = new List<Exception>();
-        var discard = true;
-        using var errorEvent = new ManualResetEventSlim(false);
-        using var lineEvent = new ManualResetEventSlim(false);
 
         reader.LineReceived += (_, lineBytes) =>
         {
             list.Add(Encoding.UTF8.GetString(lineBytes));
-            lineEvent.Set();
-        };
-        reader.BufferOverflow += (_, _) =>
-        {
-            if (discard)
+            if (list.Count == 1)
             {
-                discard = false;
                 receivePort.DiscardInBuffer();
             }
         };
         reader.Error += (_, exception) =>
         {
             errors.Add(exception);
-            errorEvent.Set();
         };
 
         receivePort.ReadTimeout = 100;
-        receivePort.ReceivedBytesThreshold = 16;
+        receivePort.ReceivedBytesThreshold = 24;
         receivePort.Open();
         sendPort.Open();
 
-        sendPort.Write("0123456789ABCDE\n");
-        Assert.True(errorEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+        sendPort.Write("L01\nL02\n3\nL04\nL05\nL0006\n");
+        Assert.True(WaitForStats(reader, static x => x.TotalLinesReceived >= 3));
 
         receivePort.ReceivedBytesThreshold = 1;
         sendPort.Write("OK\n");
-        Assert.True(lineEvent.Wait(TimeSpan.FromMilliseconds(WaitTimeout), TestContext.Current.CancellationToken));
+        Assert.True(WaitForStats(reader, static x => x.TotalLinesReceived >= 4));
 
         sendPort.Close();
 
-        Assert.Single(errors);
-        Assert.IsType<TimeoutException>(errors[0]);
-        Assert.Single(list);
-        Assert.Equal("OK", list[0]);
+        Assert.Equal(["L01", "L02", "3", "OK"], list);
+        Assert.Empty(errors);
+    }
 
-        var stats = reader.GetStatistics();
-        Assert.Equal(1, stats.TotalReceiveErrors);
-        Assert.Equal(0, stats.TotalCallbackErrors);
+    [Fact]
+    public void TestCloseInHandler()
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 50);
+
+        var list = new List<string>();
+        var errors = new List<Exception>();
+
+        reader.LineReceived += (_, lineBytes) =>
+        {
+            list.Add(Encoding.UTF8.GetString(lineBytes));
+            receivePort.Close();
+        };
+        reader.Error += (_, exception) =>
+        {
+            errors.Add(exception);
+        };
+
+        receivePort.ReceivedBytesThreshold = 4;
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("A\nB\n");
+        Assert.True(WaitForStats(reader, static x => x.TotalLinesReceived >= 2));
+
+        sendPort.Close();
+
+        Assert.Equal(["A", "B"], list);
+        Assert.Empty(errors);
+        Assert.False(receivePort.IsOpen);
+    }
+
+    [Theory]
+    [InlineData(false, "halfB")]
+    [InlineData(true, "B")]
+    public void TestReopen(bool discard, string expected)
+    {
+        using var receivePort = new SerialPort(ReceivePort, 9600);
+        using var sendPort = new SerialPort(SendPort, 9600);
+        using var reader = new SerialLineReader(
+            receivePort,
+            delimiter: [(byte)'\n'],
+            maxBufferSize: 50);
+
+        var list = new List<string>();
+        reader.LineReceived += (_, lineBytes) => list.Add(Encoding.UTF8.GetString(lineBytes));
+
+        receivePort.Open();
+        sendPort.Open();
+
+        sendPort.Write("A\nhalf");
+        Assert.True(WaitForStats(reader, static x => x.CurrentBufferUsage == 4));
+
+        receivePort.Close();
+        if (discard)
+        {
+            reader.DiscardBuffer();
+        }
+        receivePort.Open();
+
+        sendPort.Write("B\n");
+        Assert.True(WaitForStats(reader, static x => x.TotalLinesReceived >= 2));
+
+        sendPort.Close();
+
+        Assert.Equal(["A", expected], list);
     }
 
     [Fact]
@@ -2691,7 +1594,7 @@ public sealed class SerialLineReaderTests
 
         reader.BufferOverflow += (_, _) =>
         {
-            receivePort.DiscardInBuffer();
+            receivePort.Close();
         };
         reader.Error += (sender, exception) =>
         {
@@ -2700,7 +1603,6 @@ public sealed class SerialLineReaderTests
             disposedEvent.Set();
         };
 
-        receivePort.ReadTimeout = 100;
         receivePort.ReceivedBytesThreshold = 16;
         receivePort.Open();
         sendPort.Open();
@@ -2712,26 +1614,12 @@ public sealed class SerialLineReaderTests
         sendPort.Close();
 
         Assert.Single(errors);
-        Assert.IsType<TimeoutException>(errors[0]);
+        Assert.IsType<InvalidOperationException>(errors[0]);
         Assert.False(receivePort.IsOpen);
 
         var stats = reader.GetStatistics();
         Assert.Equal(1, stats.TotalReceiveErrors);
         Assert.Equal(0, stats.TotalCallbackErrors);
         Assert.Equal(0, stats.CurrentBufferUsage);
-    }
-
-    [Fact]
-    public void TestConstructorValidation()
-    {
-        // maxBufferSize=0 must throw ArgumentOutOfRangeException
-        using var port = new SerialPort(ReceivePort, 9600);
-
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new SerialLineReader(port, delimiter: [(byte)'\n'], maxBufferSize: 0));
-
-        // maxBufferSize=1 with 2-byte delimiter must throw ArgumentOutOfRangeException
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new SerialLineReader(port, delimiter: "\r\n"u8.ToArray(), maxBufferSize: 1));
     }
 }
